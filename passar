@@ -1,0 +1,658 @@
+# -*- coding: utf-8 -*-
+"""
+JARVIS Audio Node - Cliente Android (Pydroid 3)
+
+Executado no celular. Sobe um servidor HTTP local exclusivo em 127.0.0.1:8765,
+entrega a página de gravação para o Chrome e repassa o áudio ao computador
+pela rede Tailscale. Não faz reconhecimento de voz nem IA: apenas transporta áudio.
+
+Dependências: somente a biblioteca padrão do Python.
+"""
+
+import json
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# ==============================================================
+# CONFIGURAÇÃO
+# ==============================================================
+# Substitua IP_TAILSCALE_DO_PC pelo IPv4 Tailscale real do computador
+# (ex.: 100.101.102.103). Use o comando: tailscale ip -4
+PC_BASE_URL = "http://100.67.213.75:8766"
+
+# Deve ser EXATAMENTE igual ao TOKEN_COMPARTILHADO do jarvis_pc_audio_server.py.
+TOKEN_COMPARTILHADO = "I6lIAPX-fNewYbHlVZwWp7RmVcfQiEgD54Mja9hYSNk"
+
+LOCAL_HOST = "127.0.0.1"
+LOCAL_PORT = 8765
+
+MAX_AUDIO_BYTES = 8 * 1024 * 1024
+TIMEOUT_PC_SEGUNDOS = 30
+TIMEOUT_STATUS_SEGUNDOS = 5
+TIMEOUT_CONEXAO_LOCAL = 60
+
+TIPOS_AUDIO_PERMITIDOS = (
+    "audio/webm",
+    "audio/ogg",
+    "audio/mp4",
+    "audio/mpeg",
+    "audio/wav",
+    "audio/x-wav",
+)
+
+PLACEHOLDER_PC_URL = "IP_TAILSCALE_DO_PC"
+PLACEHOLDER_TOKEN = "TROQUE_PELO_MESMO_TOKEN_DO_PC"
+TAMANHO_MINIMO_TOKEN = 32
+
+
+def registrar(mensagem):
+    """Log simples no console. Nunca recebe conteúdo de áudio nem o token."""
+    print(f"[JARVIS-MOBILE {datetime.now():%H:%M:%S}] {mensagem}", flush=True)
+
+
+def configuracao_valida():
+    """Confere se o usuário preencheu o IP e o token antes de tentar conectar."""
+    if PLACEHOLDER_PC_URL in PC_BASE_URL:
+        return False
+    if not PC_BASE_URL.startswith("http://"):
+        return False
+    if TOKEN_COMPARTILHADO == PLACEHOLDER_TOKEN:
+        return False
+    if len(TOKEN_COMPARTILHADO) < TAMANHO_MINIMO_TOKEN:
+        return False
+    return True
+
+
+def tipo_base(content_type):
+    """Remove parâmetros do MIME, por exemplo 'audio/webm;codecs=opus' -> 'audio/webm'."""
+    return (content_type or "").split(";")[0].strip().lower()
+
+
+def cabecalhos_autenticacao():
+    return {"Authorization": f"Bearer {TOKEN_COMPARTILHADO}"}
+
+
+def json_bytes(objeto):
+    return json.dumps(objeto, ensure_ascii=False).encode("utf-8")
+
+
+def consultar_pc_health():
+    """Verifica se o PC responde em /health com o token correto."""
+    requisicao = urllib.request.Request(
+        PC_BASE_URL + "/health",
+        headers=cabecalhos_autenticacao(),
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(requisicao, timeout=TIMEOUT_STATUS_SEGUNDOS) as resposta:
+            dados = json.loads(resposta.read().decode("utf-8"))
+            return True, "PC conectado.", dados
+    except urllib.error.HTTPError as erro:
+        if erro.code == 401:
+            return False, "O PC recusou o token. Confira se é exatamente o mesmo nos dois arquivos.", None
+        return False, f"O PC respondeu com erro {erro.code}.", None
+    except OSError:
+        return (
+            False,
+            "Não consegui alcançar o PC. Confira se o Tailscale está ligado nos dois aparelhos "
+            "e se o servidor do PC está rodando.",
+            None,
+        )
+
+
+def status_conexao():
+    """Monta a resposta da rota /api/status."""
+    if not configuracao_valida():
+        return 503, {
+            "conectado": False,
+            "mensagem": "Configure PC_BASE_URL e TOKEN_COMPARTILHADO no topo do jarvis_mobile.py.",
+        }
+    conectado, mensagem, dados_pc = consultar_pc_health()
+    return 200, {"conectado": conectado, "mensagem": mensagem, "pc": dados_pc}
+
+
+def encaminhar_audio(corpo, content_type):
+    """
+    Envia os bytes do áudio ao PC e devolve (status, content_type, corpo).
+    Em caso de falha, o corpo é um JSON com a mensagem de erro.
+    """
+    requisicao = urllib.request.Request(
+        PC_BASE_URL + "/api/audio",
+        data=corpo,
+        headers={**cabecalhos_autenticacao(), "Content-Type": content_type},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(requisicao, timeout=TIMEOUT_PC_SEGUNDOS) as resposta:
+            tipo_resposta = resposta.headers.get("Content-Type", content_type)
+            return resposta.status, tipo_resposta, resposta.read()
+    except urllib.error.HTTPError as erro:
+        mensagem = "O PC recusou o áudio."
+        if erro.code == 401:
+            mensagem = "O PC recusou o token. Confira o TOKEN_COMPARTILHADO nos dois arquivos."
+        elif erro.code == 413:
+            mensagem = "O áudio é maior que o limite de 8 MB."
+        registrar(f"PC respondeu com erro HTTP {erro.code} ao receber o áudio.")
+        return erro.code, "application/json; charset=utf-8", json_bytes({"erro": mensagem})
+    except OSError:
+        registrar("Falha de rede ao encaminhar o áudio para o PC.")
+        return 502, "application/json; charset=utf-8", json_bytes({
+            "erro": "Não consegui enviar o áudio ao PC. Verifique o Tailscale e o servidor do PC.",
+        })
+
+
+class ManipuladorLocal(BaseHTTPRequestHandler):
+    """Atende o Chrome do próprio celular."""
+
+    server_version = "JarvisMobile/1.0"
+    timeout = TIMEOUT_CONEXAO_LOCAL
+
+    def log_message(self, formato, *args):
+        # Registra apenas método, caminho e status. Não registra corpo nem cabeçalhos.
+        registrar(f"{self.address_string()} {formato % args}")
+
+    def do_GET(self):
+        caminho = self.path.split("?")[0]
+        if caminho == "/":
+            self._bytes(200, "text/html; charset=utf-8", PAGINA_HTML.encode("utf-8"))
+        elif caminho == "/api/status":
+            codigo, dados = status_conexao()
+            self._bytes(codigo, "application/json; charset=utf-8", json_bytes(dados))
+        else:
+            self._bytes(404, "application/json; charset=utf-8", json_bytes({"erro": "Rota não encontrada."}))
+
+    def do_POST(self):
+        caminho = self.path.split("?")[0]
+        if caminho != "/api/talk":
+            self.close_connection = True
+            self._bytes(404, "application/json; charset=utf-8", json_bytes({"erro": "Rota não encontrada."}))
+            return
+
+        corpo, erro = self._ler_audio()
+        if erro is not None:
+            self.close_connection = True
+            codigo, mensagem = erro
+            self._bytes(codigo, "application/json; charset=utf-8", json_bytes({"erro": mensagem}))
+            return
+
+        if not configuracao_valida():
+            self._bytes(503, "application/json; charset=utf-8", json_bytes({
+                "erro": "Configure PC_BASE_URL e TOKEN_COMPARTILHADO no jarvis_mobile.py.",
+            }))
+            return
+
+        content_type = self.headers.get("Content-Type")
+        registrar(f"Áudio do navegador: {len(corpo)} bytes, tipo {tipo_base(content_type)}. Encaminhando ao PC.")
+        codigo, tipo_resposta, dados = encaminhar_audio(corpo, content_type)
+        registrar(f"Resposta do PC: status {codigo}, {len(dados)} bytes.")
+        self._bytes(codigo, tipo_resposta, dados)
+
+    def _ler_audio(self):
+        """Valida cabeçalhos e lê o corpo. Retorna (corpo, None) ou (None, (codigo, mensagem))."""
+        if self.headers.get("Transfer-Encoding"):
+            return None, (411, "Envie o áudio com Content-Length, sem transferência fragmentada.")
+
+        content_length = self.headers.get("Content-Length", "")
+        if not content_length.isdigit():
+            return None, (411, "Content-Length ausente ou inválido.")
+
+        tamanho = int(content_length)
+        if tamanho == 0:
+            return None, (400, "O áudio está vazio.")
+        if tamanho > MAX_AUDIO_BYTES:
+            return None, (413, "O áudio é maior que o limite de 8 MB.")
+
+        if tipo_base(self.headers.get("Content-Type")) not in TIPOS_AUDIO_PERMITIDOS:
+            return None, (415, "Tipo de áudio não suportado.")
+
+        corpo = self.rfile.read(tamanho)
+        if len(corpo) != tamanho:
+            return None, (400, "O envio do áudio foi interrompido.")
+        return corpo, None
+
+    def _bytes(self, codigo, content_type, corpo):
+        try:
+            self.send_response(codigo)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(corpo)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(corpo)
+        except (BrokenPipeError, ConnectionResetError):
+            registrar("O navegador fechou a conexão antes da resposta.")
+
+
+# ==============================================================
+# INTERFACE WEB (HTML + CSS + JavaScript incorporados)
+# Não contém o token. Não usa CDN, imagens externas nem frameworks.
+# ==============================================================
+PAGINA_HTML = r"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JARVIS Audio Node</title>
+<style>
+:root {
+  --preto: #000;
+  --grafite: #1a1d22;
+  --grafite-claro: #2a2f36;
+  --cinza: #8a9099;
+  --branco: #f2f4f7;
+  --ok: #6fbf8b;
+  --erro: #b94a48;
+  --erro-texto: #ebaaa8;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--preto);
+  color: var(--branco);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+body { display: flex; justify-content: center; padding: 28px 16px; }
+main {
+  width: 100%;
+  max-width: 420px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+.logo {
+  margin: 0;
+  font-size: 2rem;
+  font-weight: 300;
+  letter-spacing: 0.35em;
+  text-align: center;
+}
+.subtitulo {
+  margin-top: 6px;
+  font-size: 0.72rem;
+  letter-spacing: 0.4em;
+  color: var(--cinza);
+  text-align: center;
+}
+.painel {
+  width: 100%;
+  background: var(--grafite);
+  border: 1px solid var(--grafite-claro);
+  border-radius: 16px;
+  padding: 16px;
+}
+.conexao {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.92rem;
+}
+.bolinha {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--cinza);
+  flex: 0 0 auto;
+}
+.bolinha.ok { background: var(--ok); }
+.bolinha.erro { background: var(--erro); }
+.botao-secundario {
+  width: 100%;
+  margin-top: 12px;
+  padding: 11px 14px;
+  background: transparent;
+  color: var(--branco);
+  border: 1px solid #3a3f48;
+  border-radius: 10px;
+  font-size: 0.92rem;
+  cursor: pointer;
+}
+.botao-secundario:disabled { opacity: 0.4; cursor: not-allowed; }
+.botao-gravar {
+  width: 136px;
+  height: 136px;
+  border-radius: 50%;
+  border: 2px solid #3a3f48;
+  background: radial-gradient(circle at 30% 30%, #323841, #101215);
+  color: var(--branco);
+  font-size: 0.9rem;
+  letter-spacing: 0.15em;
+  cursor: pointer;
+  transition: transform 0.15s;
+}
+.botao-gravar:active { transform: scale(0.97); }
+.botao-gravar.gravando {
+  border-color: var(--erro);
+  animation: pulso 1.2s infinite;
+}
+.botao-gravar:disabled { opacity: 0.4; cursor: not-allowed; animation: none; }
+@keyframes pulso {
+  0% { box-shadow: 0 0 0 0 rgba(185, 74, 72, 0.6); }
+  70% { box-shadow: 0 0 0 18px rgba(185, 74, 72, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(185, 74, 72, 0); }
+}
+.botao-parar {
+  width: 100%;
+  padding: 14px;
+  background: var(--grafite-claro);
+  color: var(--branco);
+  border: 1px solid #3a3f48;
+  border-radius: 12px;
+  font-size: 1rem;
+  cursor: pointer;
+}
+.botao-parar:disabled { opacity: 0.35; cursor: not-allowed; }
+.estado {
+  min-height: 1.4em;
+  text-align: center;
+  font-size: 0.98rem;
+  color: var(--cinza);
+}
+.erro-msg {
+  min-height: 1.2em;
+  text-align: center;
+  font-size: 0.9rem;
+  color: var(--erro-texto);
+}
+.indicadores {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+.chip {
+  padding: 6px 10px;
+  border: 1px solid var(--grafite-claro);
+  border-radius: 999px;
+  font-size: 0.7rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--cinza);
+}
+.chip.ativo {
+  color: var(--branco);
+  border-color: var(--branco);
+}
+audio { width: 100%; margin-top: 6px; }
+.rotulo {
+  font-size: 0.7rem;
+  letter-spacing: 0.2em;
+  color: var(--cinza);
+  text-transform: uppercase;
+  margin-bottom: 8px;
+}
+.centro { display: flex; flex-direction: column; align-items: center; gap: 14px; width: 100%; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 class="logo">JARVIS</h1>
+    <div class="subtitulo">AUDIO NODE</div>
+  </header>
+
+  <section class="painel">
+    <div class="conexao">
+      <span id="bolinha" class="bolinha"></span>
+      <span id="textoConexao">Conexão ainda não verificada</span>
+    </div>
+    <button id="btnTestar" class="botao-secundario" onclick="testarConexao()">Testar conexão com o PC</button>
+  </section>
+
+  <section class="painel centro">
+    <div class="indicadores">
+      <span id="chipGravando" class="chip">Gravando</span>
+      <span id="chipEnviando" class="chip">Enviando</span>
+      <span id="chipResposta" class="chip">Resposta recebida</span>
+    </div>
+
+    <button id="btnGravar" class="botao-gravar" onclick="iniciarGravacao()">GRAVAR</button>
+
+    <button id="btnParar" class="botao-parar" onclick="pararGravacao()" disabled>Parar e enviar</button>
+
+    <div id="estado" class="estado">Pronto. Toque em GRAVAR e fale.</div>
+    <div id="erro" class="erro-msg"></div>
+  </section>
+
+  <section class="painel">
+    <div class="rotulo">Resposta do PC</div>
+    <audio id="player" controls></audio>
+  </section>
+</main>
+
+<script>
+const URL_TALK = "/api/talk";
+const URL_STATUS = "/api/status";
+const LIMITE_BYTES = 8 * 1024 * 1024;
+const TIPOS_PREFERIDOS = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+
+let gravador = null;
+let fluxo = null;
+let trechos = [];
+let tipoGravado = "";
+let ocupado = false;
+let urlAudioAtual = null;
+
+function el(id) { return document.getElementById(id); }
+
+function mostrarErro(texto) { el("erro").textContent = texto || ""; }
+
+function mostrarEstado(texto) { el("estado").textContent = texto; }
+
+function marcarChip(id, ativo) { el(id).classList.toggle("ativo", !!ativo); }
+
+function mostrarConexao(tipo, texto) {
+  el("bolinha").className = "bolinha " + (tipo || "");
+  el("textoConexao").textContent = texto;
+}
+
+function tipoBase(mime) { return (mime || "").split(";")[0].trim(); }
+
+function escolherTipoGravacao() {
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return "";
+  return TIPOS_PREFERIDOS.find(function (t) { return MediaRecorder.isTypeSupported(t); }) || "";
+}
+
+function atualizarBotoes() {
+  const gravando = !!gravador && gravador.state === "recording";
+  el("btnGravar").disabled = gravando || ocupado;
+  el("btnGravar").classList.toggle("gravando", gravando);
+  el("btnParar").disabled = !gravando;
+  el("btnTestar").disabled = gravando || ocupado;
+}
+
+async function testarConexao() {
+  mostrarErro("");
+  mostrarConexao("", "Verificando conexão com o PC...");
+  try {
+    const resposta = await fetch(URL_STATUS, { cache: "no-store" });
+    const dados = await resposta.json();
+    if (dados.conectado) {
+      mostrarConexao("ok", "PC conectado");
+    } else {
+      mostrarConexao("erro", dados.mensagem || "PC não conectado.");
+    }
+  } catch (e) {
+    mostrarConexao("erro", "O servidor local do celular não respondeu. Reabra o script no Pydroid 3.");
+  }
+}
+
+function encerrarFluxo() {
+  if (fluxo) {
+    fluxo.getTracks().forEach(function (faixa) { faixa.stop(); });
+    fluxo = null;
+  }
+}
+
+async function iniciarGravacao() {
+  mostrarErro("");
+  if (ocupado) return;
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+    mostrarErro("Este navegador não permite gravar áudio. Abra o endereço no Chrome.");
+    return;
+  }
+
+  try {
+    fluxo = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    if (e && e.name === "NotAllowedError") {
+      mostrarErro("Permissão de microfone negada. Libere o microfone para este endereço nas configurações do Chrome.");
+    } else {
+      mostrarErro("Não consegui acessar o microfone: " + (e && e.message ? e.message : "erro desconhecido."));
+    }
+    return;
+  }
+
+  tipoGravado = escolherTipoGravacao();
+  trechos = [];
+  marcarChip("chipResposta", false);
+
+  try {
+    gravador = new MediaRecorder(fluxo, tipoGravado ? { mimeType: tipoGravado } : undefined);
+  } catch (e) {
+    encerrarFluxo();
+    mostrarErro("Este navegador não suporta o formato de gravação necessário.");
+    return;
+  }
+
+  if (!tipoGravado) {
+    tipoGravado = gravador.mimeType || "audio/webm";
+  }
+
+  gravador.ondataavailable = function (evento) {
+    if (evento.data && evento.data.size > 0) trechos.push(evento.data);
+  };
+  gravador.onstop = function () { enviarGravacao(); };
+  gravador.onerror = function () {
+    mostrarErro("Ocorreu um erro durante a gravação. Tente novamente.");
+  };
+
+  gravador.start();
+  marcarChip("chipGravando", true);
+  mostrarEstado("Gravando... fale e toque em Parar e enviar.");
+  atualizarBotoes();
+}
+
+function pararGravacao() {
+  if (gravador && gravador.state === "recording") {
+    gravador.stop();
+    marcarChip("chipGravando", false);
+    mostrarEstado("Finalizando gravação...");
+    atualizarBotoes();
+  }
+}
+
+async function enviarGravacao() {
+  encerrarFluxo();
+  marcarChip("chipGravando", false);
+
+  if (trechos.length === 0) {
+    mostrarErro("Nenhum áudio foi capturado. Tente gravar novamente.");
+    mostrarEstado("Pronto. Toque em GRAVAR e fale.");
+    atualizarBotoes();
+    return;
+  }
+
+  const blob = new Blob(trechos, { type: tipoGravado });
+  trechos = [];
+
+  if (blob.size > LIMITE_BYTES) {
+    mostrarErro("A gravação ultrapassa o limite de 8 MB. Grave uma fala mais curta.");
+    mostrarEstado("Pronto. Toque em GRAVAR e fale.");
+    atualizarBotoes();
+    return;
+  }
+
+  ocupado = true;
+  marcarChip("chipEnviando", true);
+  mostrarEstado("Enviando áudio para o JARVIS...");
+  atualizarBotoes();
+
+  try {
+    const resposta = await fetch(URL_TALK, {
+      method: "POST",
+      headers: { "Content-Type": tipoBase(tipoGravado) },
+      body: blob,
+    });
+
+    if (!resposta.ok) {
+      let mensagem = "Falha ao enviar o áudio (código " + resposta.status + ").";
+      try {
+        const dados = await resposta.json();
+        if (dados && dados.erro) mensagem = dados.erro;
+      } catch (ignorado) {}
+      throw new Error(mensagem);
+    }
+
+    const retorno = await resposta.blob();
+    tocarResposta(retorno);
+    mostrarEstado("Resposta recebida.");
+  } catch (e) {
+    mostrarErro(e && e.message ? e.message : "Erro de rede ao enviar o áudio.");
+    mostrarEstado("Pronto. Toque em GRAVAR e fale.");
+  } finally {
+    ocupado = false;
+    marcarChip("chipEnviando", false);
+    atualizarBotoes();
+  }
+}
+
+function tocarResposta(blob) {
+  if (urlAudioAtual) URL.revokeObjectURL(urlAudioAtual);
+  urlAudioAtual = URL.createObjectURL(blob);
+  const player = el("player");
+  player.src = urlAudioAtual;
+  marcarChip("chipResposta", true);
+  player.play().catch(function () {
+    mostrarEstado("Resposta recebida. Toque em play no player para ouvir.");
+  });
+}
+
+atualizarBotoes();
+</script>
+</body>
+</html>
+"""
+
+
+def validar_arranque():
+    """Garante que o servidor local continue preso ao loopback."""
+    if LOCAL_HOST != "127.0.0.1":
+        registrar("ERRO: LOCAL_HOST deve ser 127.0.0.1 para manter o servidor local privado.")
+        sys.exit(1)
+
+
+def main():
+    validar_arranque()
+
+    if not configuracao_valida():
+        registrar("ATENÇÃO: configure PC_BASE_URL e TOKEN_COMPARTILHADO no topo do arquivo.")
+        registrar("A interface abrirá, mas a conexão com o PC só funcionará depois disso.")
+
+    try:
+        servidor = ThreadingHTTPServer((LOCAL_HOST, LOCAL_PORT), ManipuladorLocal)
+    except OSError as erro:
+        registrar(f"Não foi possível usar {LOCAL_HOST}:{LOCAL_PORT} ({erro}).")
+        registrar("Feche outra execução deste script e tente novamente.")
+        sys.exit(1)
+
+    servidor.daemon_threads = True
+    registrar(f"Servidor local ativo em http://{LOCAL_HOST}:{LOCAL_PORT}")
+    registrar("Abra esse endereço no Chrome do celular. Use Stop no Pydroid 3 para encerrar.")
+
+    try:
+        servidor.serve_forever()
+    except KeyboardInterrupt:
+        registrar("Encerrando por solicitação do usuário.")
+    finally:
+        servidor.server_close()
+        registrar("Servidor local encerrado.")
+
+
+if __name__ == "__main__":
+    main()
